@@ -1,0 +1,12 @@
+# Lista de acoes da B3 para processamento em lote (um ticker por linha)
+# Linhas em branco e comentarios iniciados com '#' sao ignorados.
+VALE3.SA
+PETR4.SA
+ITUB4.SA
+BBDC4.SA
+BBAS3.SA
+ABEV3.SA
+WEGE3.SA
+RENT3.SA
+SUZB3.SA
+B3SA3.SA

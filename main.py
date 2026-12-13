@@ -1,3 +1,7 @@
+import argparse
+from datetime import datetime
+from pathlib import Path
+
 import yfinance as yf
 
 
@@ -40,19 +44,31 @@ def baixar_dados(ticker, periodo="1y", auto_adjust=False):
     return dados
 
 
+def calcular_preco_limite(close_anterior, queda_para_compra, dividendo=0.0):
+    """Calcula o preco limite ajustando o fechamento anterior por proventos na data ex."""
+    close_referencia = max(0.0, close_anterior - dividendo)
+    return close_referencia * (1 - queda_para_compra)
+
+
 def executar_backtest(dados, queda_para_compra=0.01):
     """Compra em queda do fechamento anterior e vende no fechamento do dia."""
     if not 0 < queda_para_compra < 1:
         raise ValueError("queda_para_compra deve ser um valor entre 0 e 1.")
 
+    tem_dividends = "Dividends" in dados.columns
     trades_realizados = []
 
     for i in range(1, len(dados)):
         preco_fechamento_anterior = float(dados["Close"].iloc[i - 1])
+        dividendo = float(dados["Dividends"].iloc[i]) if tem_dividends else 0.0
         preco_abertura = float(dados["Open"].iloc[i])
         preco_minimo = float(dados["Low"].iloc[i])
         preco_venda = float(dados["Close"].iloc[i])
-        preco_limite = preco_fechamento_anterior * (1 - queda_para_compra)
+        preco_limite = calcular_preco_limite(
+            preco_fechamento_anterior,
+            queda_para_compra,
+            dividendo=dividendo,
+        )
 
         if preco_abertura <= preco_limite:
             preco_compra = preco_abertura
@@ -148,6 +164,11 @@ def obter_eventos_corporativos(dados, trades_realizados, queda_para_compra):
         data = dados.index[i]
         trade = trades_por_data.get(data)
         close_anterior = float(dados["Close"].iloc[i - 1])
+        preco_limite = calcular_preco_limite(
+            close_anterior,
+            queda_para_compra,
+            dividendo=dividendo,
+        )
         eventos.append(
             {
                 "data": data,
@@ -155,7 +176,7 @@ def obter_eventos_corporativos(dados, trades_realizados, queda_para_compra):
                 "open": float(dados["Open"].iloc[i]),
                 "low": float(dados["Low"].iloc[i]),
                 "close": float(dados["Close"].iloc[i]),
-                "preco_limite": close_anterior * (1 - queda_para_compra),
+                "preco_limite": preco_limite,
                 "dividendo": dividendo,
                 "split": split,
                 "gerou_trade": trade is not None,
@@ -244,11 +265,320 @@ def relatorio_comparativo(estatisticas_ajustadas, estatisticas_nominais):
         print(f"{nome:<20} {texto_ajustado:>15} {texto_nominal:>15}")
 
 
-def main():
-    ticker = "VALE3.SA"
-    periodo = "1y"
-    queda_para_compra = 0.01
+def carregar_tickers(caminho="config/tickers.txt"):
+    """Carrega a lista de tickers a partir de um arquivo texto (um por linha)."""
+    arquivo = Path(caminho)
+    if not arquivo.is_file():
+        raise FileNotFoundError(
+            f"Arquivo de tickers nao encontrado: {arquivo}."
+        )
 
+    tickers = []
+    vistos = set()
+    for linha in arquivo.read_text(encoding="utf-8").splitlines():
+        conteudo = linha.strip()
+        if not conteudo or conteudo.startswith("#"):
+            continue
+        ticker = conteudo.upper()
+        if ticker not in vistos:
+            vistos.add(ticker)
+            tickers.append(ticker)
+
+    if not tickers:
+        raise ValueError(f"Nenhum ticker valido encontrado em {arquivo}.")
+
+    return tickers
+
+
+def validar_ticker_b3(ticker):
+    """Valida se o ticker pertence ao universo B3 (sufixo .SA no Yahoo Finance)."""
+    if not isinstance(ticker, str):
+        raise ValueError("Ticker deve ser uma string.")
+    codigo = ticker.strip().upper()
+    if not codigo.endswith(".SA") or len(codigo) <= 3:
+        raise ValueError(
+            f"Ticker '{ticker}' nao pertence ao universo B3 (esperado sufixo '.SA')."
+        )
+    return codigo
+
+
+def _consolidar_lote(resultados_individuais, operacoes_consolidadas):
+    """Consolida metricas individuais e operacoes do lote sem misturar curvas."""
+    total_ativos = len(resultados_individuais)
+    ativos_ok = [r for r in resultados_individuais if r["status"] == "ok"]
+    ativos_sem_op = [
+        r for r in resultados_individuais if r["status"] == "sem_operacoes"
+    ]
+    ativos_erro = [r for r in resultados_individuais if r["status"] == "erro"]
+    ativos_validos = ativos_ok + ativos_sem_op
+
+    total_operacoes = len(operacoes_consolidadas)
+    soma_lucros = sum(op["lucro"] for op in operacoes_consolidadas)
+    soma_resultados = sum(
+        r["estatisticas"]["resultado"] for r in ativos_validos
+    )
+    resultado_medio_por_ativo = (
+        soma_resultados / len(ativos_validos) if ativos_validos else 0.0
+    )
+
+    melhor_ativo = None
+    pior_ativo = None
+    pior_max_drawdown = None
+    if ativos_ok:
+        melhor = max(ativos_ok, key=lambda r: r["estatisticas"]["resultado"])
+        pior = min(ativos_ok, key=lambda r: r["estatisticas"]["resultado"])
+        pior_dd = min(
+            ativos_ok, key=lambda r: r["estatisticas"]["max_drawdown"]
+        )
+        melhor_ativo = {
+            "ticker": melhor["ticker"],
+            "resultado": melhor["estatisticas"]["resultado"],
+            "total_trades": melhor["estatisticas"]["total_trades"],
+        }
+        pior_ativo = {
+            "ticker": pior["ticker"],
+            "resultado": pior["estatisticas"]["resultado"],
+            "total_trades": pior["estatisticas"]["total_trades"],
+        }
+        pior_max_drawdown = {
+            "ticker": pior_dd["ticker"],
+            "max_drawdown": pior_dd["estatisticas"]["max_drawdown"],
+            "data_max_drawdown": pior_dd["estatisticas"]["data_max_drawdown"],
+        }
+
+    melhor_operacao = (
+        max(operacoes_consolidadas, key=lambda op: op["retorno"])
+        if operacoes_consolidadas
+        else None
+    )
+    pior_operacao = (
+        min(operacoes_consolidadas, key=lambda op: op["retorno"])
+        if operacoes_consolidadas
+        else None
+    )
+
+    return {
+        "total_ativos_processados": total_ativos,
+        "total_ativos_com_operacoes": len(ativos_ok),
+        "total_ativos_sem_operacoes": len(ativos_sem_op),
+        "total_ativos_com_erro": len(ativos_erro),
+        "total_operacoes": total_operacoes,
+        "soma_lucros_prejuizos": soma_lucros,
+        "soma_resultados": soma_resultados,
+        "resultado_medio_por_ativo": resultado_medio_por_ativo,
+        "melhor_ativo": melhor_ativo,
+        "pior_ativo": pior_ativo,
+        "melhor_operacao": melhor_operacao,
+        "pior_operacao": pior_operacao,
+        "pior_max_drawdown": pior_max_drawdown,
+    }
+
+
+def executar_lote(tickers, periodo="1y", queda_para_compra=0.01):
+    """Executa o backtest individualmente para uma lista de acoes da B3."""
+    if not 0 < queda_para_compra < 1:
+        raise ValueError("queda_para_compra deve ser um valor entre 0 e 1.")
+
+    lista_tickers = []
+    vistos = set()
+    for item in tickers:
+        chave = item.strip().upper() if isinstance(item, str) else item
+        if chave not in vistos:
+            vistos.add(chave)
+            lista_tickers.append(item)
+
+    total = len(lista_tickers)
+    resultados_individuais = []
+    operacoes_consolidadas = []
+    erros = []
+
+    for indice, ticker_bruto in enumerate(lista_tickers, start=1):
+        ticker = (
+            ticker_bruto.strip().upper()
+            if isinstance(ticker_bruto, str)
+            else str(ticker_bruto)
+        )
+        print(f"[{indice}/{total}] Processando {ticker}...")
+
+        etapa = "validacao_ticker"
+        try:
+            ticker = validar_ticker_b3(ticker_bruto)
+
+            etapa = "coleta_dados"
+            dados = baixar_dados(ticker, periodo, auto_adjust=False)
+
+            etapa = "execucao_backtest"
+            trades = executar_backtest(dados, queda_para_compra)
+
+            etapa = "calculo_estatisticas"
+            estatisticas = calcular_estatisticas(trades, dados)
+
+            etapa = "eventos_corporativos"
+            eventos = obter_eventos_corporativos(
+                dados,
+                trades,
+                queda_para_compra,
+            )
+
+            operacoes_ticker = [{"ticker": ticker, **trade} for trade in trades]
+            eventos_ticker = [{"ticker": ticker, **evento} for evento in eventos]
+            status = "ok" if operacoes_ticker else "sem_operacoes"
+
+            resultados_individuais.append(
+                {
+                    "ticker": ticker,
+                    "status": status,
+                    "estatisticas": estatisticas,
+                    "trades": operacoes_ticker,
+                    "eventos": eventos_ticker,
+                    "erro": None,
+                }
+            )
+            operacoes_consolidadas.extend(operacoes_ticker)
+        except Exception as exc:
+            erro = {
+                "ticker": ticker,
+                "etapa": etapa,
+                "tipo": type(exc).__name__,
+                "mensagem": str(exc),
+                "data_hora": datetime.now().isoformat(timespec="seconds"),
+            }
+            erros.append(erro)
+            resultados_individuais.append(
+                {
+                    "ticker": ticker,
+                    "status": "erro",
+                    "estatisticas": None,
+                    "trades": [],
+                    "eventos": [],
+                    "erro": erro,
+                }
+            )
+
+    consolidado = _consolidar_lote(
+        resultados_individuais,
+        operacoes_consolidadas,
+    )
+    return {
+        "parametros": {
+            "periodo": periodo,
+            "queda_para_compra": queda_para_compra,
+            "auto_adjust": False,
+        },
+        "resultados_individuais": resultados_individuais,
+        "operacoes": operacoes_consolidadas,
+        "erros": erros,
+        "consolidado": consolidado,
+    }
+
+
+def _formatar_data(data):
+    """Formata data de operacao para exibicao em relatorios."""
+    if data is None:
+        return "-"
+    if hasattr(data, "date"):
+        return str(data.date())
+    return str(data)
+
+
+def relatorio_lote(resultado_lote):
+    """Exibe o resumo individual por ativo e o consolidado geral do lote."""
+    print("\n========== RESUMO INDIVIDUAL POR ATIVO ==========")
+    print(
+        f"{'Ticker':<10} {'Status':<15} {'Trades':>6} {'Gain':>5} {'Loss':>5} "
+        f"{'Resultado':>11} {'MaxDD':>10} {'GanhoMed':>10}"
+    )
+
+    for item in resultado_lote["resultados_individuais"]:
+        if item["status"] == "erro":
+            print(
+                f"{item['ticker']:<10} {'erro':<15} {'-':>6} {'-':>5} {'-':>5} "
+                f"{'-':>11} {'-':>10} {'-':>10}"
+            )
+            continue
+
+        est = item["estatisticas"]
+        print(
+            f"{item['ticker']:<10} {item['status']:<15} "
+            f"{est['total_trades']:>6} {est['total_gain']:>5} {est['total_loss']:>5} "
+            f"{est['resultado'] * 100:>10.2f}% "
+            f"{est['max_drawdown'] * 100:>9.3f}% "
+            f"{est['ganho_medio'] * 100:>9.2f}%"
+        )
+
+    c = resultado_lote["consolidado"]
+    print("\n========== RESUMO CONSOLIDADO DO LOTE ==========")
+    print(f"Total de ativos processados: {c['total_ativos_processados']}")
+    print(f"Total de ativos com operacoes: {c['total_ativos_com_operacoes']}")
+    print(f"Total de ativos sem operacoes: {c['total_ativos_sem_operacoes']}")
+    print(f"Total de ativos com erro: {c['total_ativos_com_erro']}")
+    print(f"Total de operacoes: {c['total_operacoes']}")
+    print(
+        f"Soma dos lucros e prejuizos (unitario R$): {c['soma_lucros_prejuizos']:.2f}"
+    )
+    print(
+        f"Soma dos resultados individuais (%): {c['soma_resultados'] * 100:.2f}%"
+    )
+    print(
+        f"Resultado medio por ativo: {c['resultado_medio_por_ativo'] * 100:.2f}%"
+    )
+
+    if c["melhor_ativo"] is not None:
+        ma = c["melhor_ativo"]
+        print(
+            f"Melhor ativo: {ma['ticker']} "
+            f"({ma['resultado'] * 100:.2f}% em {ma['total_trades']} trades)"
+        )
+    else:
+        print("Melhor ativo: -")
+
+    if c["pior_ativo"] is not None:
+        pa = c["pior_ativo"]
+        print(
+            f"Pior ativo: {pa['ticker']} "
+            f"({pa['resultado'] * 100:.2f}% em {pa['total_trades']} trades)"
+        )
+    else:
+        print("Pior ativo: -")
+
+    if c["melhor_operacao"] is not None:
+        mo = c["melhor_operacao"]
+        print(
+            f"Melhor operacao individual: {mo['ticker']} em {_formatar_data(mo['data'])} "
+            f"({mo['retorno'] * 100:.2f}% | lucro {mo['lucro']:.2f})"
+        )
+    else:
+        print("Melhor operacao individual: -")
+
+    if c["pior_operacao"] is not None:
+        po = c["pior_operacao"]
+        print(
+            f"Pior operacao individual: {po['ticker']} em {_formatar_data(po['data'])} "
+            f"({po['retorno'] * 100:.2f}% | lucro {po['lucro']:.2f})"
+        )
+    else:
+        print("Pior operacao individual: -")
+
+    if c["pior_max_drawdown"] is not None:
+        pdd = c["pior_max_drawdown"]
+        print(
+            f"Pior Max DrawDown individual: {pdd['ticker']} "
+            f"({pdd['max_drawdown'] * 100:.3f}% em {_formatar_data(pdd['data_max_drawdown'])})"
+        )
+    else:
+        print("Pior Max DrawDown individual: -")
+
+    if resultado_lote["erros"]:
+        print("\n========== ERROS NO PROCESSAMENTO ==========")
+        for erro in resultado_lote["erros"]:
+            print(
+                f"{erro['data_hora']} | {erro['ticker']} | "
+                f"Etapa: {erro['etapa']} | {erro['tipo']}: {erro['mensagem']}"
+            )
+
+
+def executar_individual(ticker="VALE3.SA", periodo="1y", queda_para_compra=0.01):
+    """Executa o fluxo individual completo com comparacao nominal vs ajustado."""
     # Configuracao principal: precos nominais, sem usar Adj Close na estrategia.
     dados_nominais = baixar_dados(ticker, periodo, auto_adjust=False)
     trades_nominais = executar_backtest(dados_nominais, queda_para_compra)
@@ -265,9 +595,56 @@ def main():
         queda_para_compra,
     )
 
-    relatorio(estatisticas_nominais, "RELATORIO - PRECOS NOMINAIS")
+    relatorio(estatisticas_nominais, f"RELATORIO - PRECOS NOMINAIS ({ticker})")
     relatorio_eventos_corporativos(eventos)
     relatorio_comparativo(estatisticas_ajustadas, estatisticas_nominais)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Backtest-B3: estrategia day trade de compra na queda."
+    )
+    parser.add_argument(
+        "-t",
+        "--ticker",
+        help="Executa o fluxo individual para um ticker (inclui comparacao ajustado vs nominal).",
+    )
+    parser.add_argument(
+        "-p",
+        "--periodo",
+        default="1y",
+        help="Periodo historico do Yahoo Finance (padrao: 1y).",
+    )
+    parser.add_argument(
+        "-q",
+        "--queda",
+        type=float,
+        default=0.01,
+        help="Queda percentual decimal para compra (padrao: 0.01).",
+    )
+    parser.add_argument(
+        "-f",
+        "--arquivo-tickers",
+        default="config/tickers.txt",
+        help="Caminho do arquivo de tickers para processamento em lote.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.ticker:
+        executar_individual(
+            ticker=args.ticker.strip().upper(),
+            periodo=args.periodo,
+            queda_para_compra=args.queda,
+        )
+        return
+
+    tickers = carregar_tickers(args.arquivo_tickers)
+    resultado_lote = executar_lote(
+        tickers,
+        periodo=args.periodo,
+        queda_para_compra=args.queda,
+    )
+    relatorio_lote(resultado_lote)
 
 
 if __name__ == "__main__":
